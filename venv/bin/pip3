@@ -1,4 +1,4 @@
-#!/Users/lechuga/gdp-validator/venv/bin/python3
+#!/Users/lechuga/Projects/pca-gdp-validator/venv/bin/python
 # -*- coding: utf-8 -*-
 import re
 import sys
