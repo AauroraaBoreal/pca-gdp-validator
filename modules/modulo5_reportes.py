@@ -2,26 +2,56 @@ import pandas as pd
 import numpy as np
 from datetime import datetime
 
-def buscar_retiro(df, monto_retiro):
+def buscar_retiro(df, monto_retiro, tolerancia=1.00):
     """
-    Busca el retiro más cercano al monto ingresado usando búsqueda
-    lineal vectorizada con NumPy — O(n), óptima para datos sin orden garantizado.
-    
-    Fórmula: Balance[i] - Balance[i+1] + BalanceChange[i+1] = monto retiro
+    Busca únicamente retiros reales.
+
+    movimiento_externo = Balance_actual - Balance_anterior - BalanceChange_actual
+
+    Si movimiento_externo > 0: recarga / depósito / ajuste positivo
+    Si movimiento_externo < 0: retiro / salida de saldo
     """
-    balance = df['Balance'].values
-    balance_change = df['BalanceChange'].values
 
-    # Calcular diferencias vectorialmente para todas las filas consecutivas
-    diferencias = -(balance[:-1] - balance[1:] + balance_change[1:])
+    df = df.reset_index(drop=True).copy()
 
-    # Buscar el índice con diferencia más cercana al monto ingresado
-    diff_abs = np.abs(diferencias - float(monto_retiro))
-    idx_min = np.argmin(diff_abs)
+    df["Balance"] = pd.to_numeric(df["Balance"], errors="coerce")
+    df["BalanceChange"] = pd.to_numeric(df["BalanceChange"], errors="coerce")
 
-    # idx_min corresponde a la fila i, el retiro ocurre en i+1
+    balance = df["Balance"].to_numpy(dtype=float)
+    balance_change = df["BalanceChange"].to_numpy(dtype=float)
+
+    movimiento_externo = balance[1:] - balance[:-1] - balance_change[1:]
+
+    monto_retiro = float(monto_retiro)
+
+    # Un retiro real es un movimiento externo NEGATIVO
+    candidatos_retiro = (
+        np.isfinite(movimiento_externo) &
+        (movimiento_externo < 0)
+    )
+
+    if not candidatos_retiro.any():
+        return None, None
+
+    # Convertimos el retiro a monto positivo para compararlo con lo ingresado
+    retiro_calculado = -movimiento_externo
+
+    diferencias = np.where(
+        candidatos_retiro,
+        np.abs(retiro_calculado - monto_retiro),
+        np.nan
+    )
+
+    if np.all(np.isnan(diferencias)):
+        return None, None
+
+    idx_min = int(np.nanargmin(diferencias))
+
+    if diferencias[idx_min] > tolerancia:
+        return None, None
+
     idx_retiro = idx_min + 1
-    monto_encontrado = diferencias[idx_min]
+    monto_encontrado = retiro_calculado[idx_min]
 
     return idx_retiro, monto_encontrado
 
