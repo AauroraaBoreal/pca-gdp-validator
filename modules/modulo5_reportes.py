@@ -2,56 +2,47 @@ import pandas as pd
 import numpy as np
 from datetime import datetime
 
-def buscar_retiro(df, monto_retiro, tolerancia=1.00):
+def buscar_retiro(df, monto_retiro):
     """
-    Busca únicamente retiros reales.
-
-    movimiento_externo = Balance_actual - Balance_anterior - BalanceChange_actual
-
-    Si movimiento_externo > 0: recarga / depósito / ajuste positivo
-    Si movimiento_externo < 0: retiro / salida de saldo
+    Busca el retiro más cercano al monto ingresado usando búsqueda
+    lineal vectorizada con NumPy — O(n), óptima para datos sin orden garantizado.
+    
+    Fórmula: Balance[i] - Balance[i+1] + BalanceChange[i+1] = monto retiro
     """
+    balance = df['Balance'].values
+    balance_change = df['BalanceChange'].values
 
-    df = df.reset_index(drop=True).copy()
+    # Calcular diferencias vectorialmente para todas las filas consecutivas
+    # Formula: -(Balance[i] - Balance[i+1] + BalanceChange[i+1])
+    diferencias = -(balance[:-1] - balance[1:] + balance_change[1:])
 
-    df["Balance"] = pd.to_numeric(df["Balance"], errors="coerce")
-    df["BalanceChange"] = pd.to_numeric(df["BalanceChange"], errors="coerce")
+    # Buscar el índice con diferencia más cercana al monto ingresado
+    # Solo cuenta retiros de evento 0 o del último evento de free games (EventId != '0' pero el siguiente es '0' o cambia de juego)
+    event_ids = df['EventId'].astype(str).str.strip().values
+    mismo_game = (df['GameInstanceId'].values[:-1] == df['GameInstanceId'].values[1:])
 
-    balance = df["Balance"].to_numpy(dtype=float)
-    balance_change = df["BalanceChange"].to_numpy(dtype=float)
+    cond_inicio_cero = (event_ids[:-1] == '0')
+    es_free_game_inicio = (event_ids[:-1] != '0')
+    siguiente_diferente = ~mismo_game
+    siguiente_cero = (event_ids[1:] == '0')
+    cond_ultimo_free = es_free_game_inicio & (siguiente_diferente | siguiente_cero)
 
-    movimiento_externo = balance[1:] - balance[:-1] - balance_change[1:]
+    mask_permitido = cond_inicio_cero | cond_ultimo_free
+    mask_retiros = (diferencias < -0.01) & mask_permitido
 
-    monto_retiro = float(monto_retiro)
+    diff_abs = np.full(len(diferencias), np.inf)
+    if np.any(mask_retiros):
+        diff_abs[mask_retiros] = np.abs(diferencias[mask_retiros] + float(monto_retiro))
 
-    # Un retiro real es un movimiento externo NEGATIVO
-    candidatos_retiro = (
-        np.isfinite(movimiento_externo) &
-        (movimiento_externo < 0)
-    )
+    idx_min = np.argmin(diff_abs)
 
-    if not candidatos_retiro.any():
+    # Si la diferencia más cercana supera la tolerancia de 1000 pesos, consideramos que no se encontró
+    if diff_abs[idx_min] > 1000.0:
         return None, None
 
-    # Convertimos el retiro a monto positivo para compararlo con lo ingresado
-    retiro_calculado = -movimiento_externo
-
-    diferencias = np.where(
-        candidatos_retiro,
-        np.abs(retiro_calculado - monto_retiro),
-        np.nan
-    )
-
-    if np.all(np.isnan(diferencias)):
-        return None, None
-
-    idx_min = int(np.nanargmin(diferencias))
-
-    if diferencias[idx_min] > tolerancia:
-        return None, None
-
+    # idx_min corresponde a la fila i, el retiro ocurre en i+1
     idx_retiro = idx_min + 1
-    monto_encontrado = retiro_calculado[idx_min]
+    monto_encontrado = diferencias[idx_min]
 
     return idx_retiro, monto_encontrado
 
@@ -65,24 +56,57 @@ def generar_reporte_whatsapp(df, monto_validar=None, idx_forzado=None):
         monto_encontrado = -(balance[idx_evento - 1] - balance[idx_evento] + balance_change[idx_evento])
     elif monto_validar is not None and float(monto_validar) > 0:
         idx_evento, monto_encontrado = buscar_retiro(df, monto_validar)
+        if idx_evento is None:
+            raise ValueError(f"No se encontró ningún retiro cercano a ${float(monto_validar):,.2f} MXN en el archivo.")
     else:
         balance = df['Balance'].values
         balance_change = df['BalanceChange'].values
         diferencias = -(balance[:-1] - balance[1:] + balance_change[1:])
-        idx_min = np.argmax(diferencias)
-        idx_evento = idx_min + 1
-        monto_encontrado = diferencias[idx_min]
+
+        # Solo cuenta retiros de evento 0 o del último evento de free games
+        event_ids = df['EventId'].astype(str).str.strip().values
+        mismo_game = (df['GameInstanceId'].values[:-1] == df['GameInstanceId'].values[1:])
+
+        cond_inicio_cero = (event_ids[:-1] == '0')
+        es_free_game_inicio = (event_ids[:-1] != '0')
+        siguiente_diferente = ~mismo_game
+        siguiente_cero = (event_ids[1:] == '0')
+        cond_ultimo_free = es_free_game_inicio & (siguiente_diferente | siguiente_cero)
+
+        mask_permitido = cond_inicio_cero | cond_ultimo_free
+        mask_retiros = (diferencias < -0.01) & mask_permitido
+
+        if np.any(mask_retiros):
+            diferencias_filtradas = np.full(len(diferencias), np.inf)
+            diferencias_filtradas[mask_retiros] = diferencias[mask_retiros]
+            idx_min = np.argmin(diferencias_filtradas)
+            idx_evento = idx_min + 1
+            monto_encontrado = diferencias[idx_min]
+        else:
+            idx_evento = 1
+            monto_encontrado = 0.0
 
     evento_principal = df.loc[idx_evento]
 
-    # Última recarga antes del retiro
-    recargas = df[(df['clasificacion'] == 'recarga') & (df.index < idx_evento)]
-    idx_recarga = recargas.index[-1] if not recargas.empty else 0
+    # Última recarga antes del retiro (recarga es cuando la diferencia > 0)
+    balance = df['Balance'].values
+    balance_change = df['BalanceChange'].values
+    diferencias_todas = -(balance[:-1] - balance[1:] + balance_change[1:])
+    indices_recargas = np.where(diferencias_todas[:idx_evento] > 0)[0]
+    idx_recarga = indices_recargas[-1] + 1 if len(indices_recargas) > 0 else 0
 
     tramo = df.loc[idx_recarga:idx_evento]
     balance_inicial = tramo['BalanceStart'].iloc[0]
-    fila_inicio = idx_recarga + 1
-    fila_retiro = idx_evento + 1
+    fila_inicio = int(df.loc[idx_recarga, '_fila_csv']) if '_fila_csv' in df.columns else idx_recarga + 1
+    if '_fila_csv' in df.columns:
+        fila_antes = int(df.loc[idx_evento - 1, '_fila_csv']) if (idx_evento - 1) in df.index else int(df.loc[idx_evento, '_fila_csv']) - 1
+        fila_despues = int(df.loc[idx_evento, '_fila_csv'])
+        if fila_despues - fila_antes > 1:
+            fila_retiro = fila_antes + 1
+        else:
+            fila_retiro = fila_despues
+    else:
+        fila_retiro = idx_evento + 1
 
     # Balance justo antes del retiro (fila anterior al retiro)
     idx_anterior = idx_evento - 1
@@ -110,7 +134,7 @@ def generar_reporte_whatsapp(df, monto_validar=None, idx_forzado=None):
             f"${jp['TotalBet']:,.2f} MXN en el juego {jp['GameId']}."
         )
     else:
-        ganancias_altas = tramo[tramo['clasificacion'] == 'ganancia_alta']
+        ganancias_altas = tramo[tramo['ratio_ganancia'] >= 26]
         if not ganancias_altas.empty:
             ga = ganancias_altas.loc[ganancias_altas['TotalWin'].idxmax()]
             comentario_extra = (
@@ -144,7 +168,9 @@ def generar_reporte_qa(df_anomalias):
 
     lineas = []
     lineas.append("⚠️ REPORTE DE ALERTA - ÁREA DE QA")
-    lineas.append(f"Fecha de generación: {datetime.now().strftime('%d/%m/%Y %H:%M')}")
+    from datetime import timezone, timedelta
+    tz_peru = timezone(timedelta(hours=-5))
+    lineas.append(f"Fecha de generación: {datetime.now(tz_peru).strftime('%d/%m/%Y %H:%M')}")
     lineas.append(f"Total de registros sospechosos: {len(df_anomalias)}")
     lineas.append("-" * 50)
 

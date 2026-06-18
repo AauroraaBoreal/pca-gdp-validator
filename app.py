@@ -1,7 +1,10 @@
+# pyrefly: ignore [missing-import]
 import streamlit as st
 import pandas as pd
 import os
+# pyrefly: ignore [missing-import]
 from supabase import create_client
+# pyrefly: ignore [missing-import]
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -85,124 +88,6 @@ def logout():
     st.session_state.clear()
     st.rerun()
 
-def agregar_clasificacion_reporte(df):
-    """
-    Crea la columna 'clasificacion' necesaria para los reportes.
-    No usa Random Forest.
-    No decide si el caso es sospechoso.
-    """
-    df = df.copy()
-
-    if "TotalJPWin" not in df.columns:
-        df["TotalJPWin"] = 0
-
-    df["TotalJPWin"] = df["TotalJPWin"].fillna(0)
-
-    if "ratio_ganancia" not in df.columns:
-        df["ratio_ganancia"] = 0
-        mask = df["TotalBet"] > 0
-        df.loc[mask, "ratio_ganancia"] = df.loc[mask, "TotalWin"] / df.loc[mask, "TotalBet"]
-
-    df["clasificacion"] = "jugada_normal"
-
-    df.loc[
-        (df["BalanceChange"] > 0) &
-        (df["TotalBet"] == 0) &
-        (df["TotalWin"] == 0),
-        "clasificacion"
-    ] = "recarga"
-
-    df.loc[
-        (df["BalanceChange"] < 0) &
-        (df["TotalBet"] == 0) &
-        (df["TotalWin"] == 0),
-        "clasificacion"
-    ] = "retiro"
-
-    df.loc[
-        df["TotalJPWin"] > 0,
-        "clasificacion"
-    ] = "jackpot"
-
-    df.loc[
-        (df["ratio_ganancia"] >= 26) &
-        (df["TotalJPWin"] == 0),
-        "clasificacion"
-    ] = "ganancia_alta"
-
-    df.loc[
-        (df["ratio_ganancia"] >= 11) &
-        (df["ratio_ganancia"] < 26) &
-        (df["TotalJPWin"] == 0),
-        "clasificacion"
-    ] = "ganancia_media"
-
-    df.loc[
-        (df["ratio_ganancia"] > 0) &
-        (df["ratio_ganancia"] < 11) &
-        (df["TotalJPWin"] == 0),
-        "clasificacion"
-    ] = "ganancia_normal"
-
-    return df
-
-
-def clasificar_jugada_por_ia(row):
-    """
-    Clasificación interpretativa basada en la salida del modelo no supervisado.
-    """
-    if row.get("es_anomalia") == True:
-        tipo = row.get("tipo_anomalia")
-
-        if pd.notna(tipo) and str(tipo).strip() != "":
-            return tipo
-
-        score = row.get("anomalia_score", 0)
-
-        if score <= -0.15:
-            return "anomalia_alta"
-        elif score <= -0.08:
-            return "anomalia_media"
-        else:
-            return "anomalia_baja"
-
-    return "normal"
-
-
-def agregar_clasificacion_ia(df):
-    df = df.copy()
-    df["clasificacion_ia"] = df.apply(clasificar_jugada_por_ia, axis=1)
-    return df
-
-def clasificar_jugada_por_ia(row):
-    """
-    Clasifica cada jugada usando la salida del modelo no supervisado.
-    No usa Random Forest.
-    """
-
-    if row.get("es_anomalia") == True:
-        tipo = row.get("tipo_anomalia")
-
-        if pd.notna(tipo) and str(tipo).strip() != "":
-            return tipo
-
-        score = row.get("anomalia_score", 0)
-
-        if score <= -0.15:
-            return "anomalia_alta"
-        elif score <= -0.08:
-            return "anomalia_media"
-        else:
-            return "anomalia_baja"
-
-    return "normal"
-
-
-def agregar_clasificacion_ia(df):
-    df = df.copy()
-    df["clasificacion_ia"] = df.apply(clasificar_jugada_por_ia, axis=1)
-    return df
-
 # --- PROCESAR CSV ---
 def procesar_archivo(uploaded_file, monto_validar=None):
     import tempfile
@@ -219,14 +104,8 @@ def procesar_archivo(uploaded_file, monto_validar=None):
         with st.spinner("Cargando y preprocesando datos..."):
             df = cargar_csv(tmp_path)
 
-        with st.spinner("Preparando clasificación auxiliar para reportes..."):
-            df = agregar_clasificacion_reporte(df)
-
-        with st.spinner("Detectando anomalías con PCA + Isolation Forest..."):
+        with st.spinner("Detectando anomalías..."):
             df, _ = detectar_anomalias(df)
-
-        with st.spinner("Agregando clasificación IA..."):
-            df = agregar_clasificacion_ia(df)
 
         with st.spinner("Guardando en base de datos..."):
             crear_tablas()
@@ -246,51 +125,7 @@ def procesar_archivo(uploaded_file, monto_validar=None):
     except Exception as e:
         os.unlink(tmp_path)
         raise e
-
-def buscar_retiro_real(df, monto_retiro, tolerancia=1.00):
-    """
-    Busca retiros reales usando el signo del movimiento externo.
-
-    movimiento_externo = Balance_actual - Balance_anterior - BalanceChange_actual
-
-    Si movimiento_externo > 0  => recarga / entrada de dinero
-    Si movimiento_externo < 0  => retiro / salida de dinero
-    """
-
-    df_work = df.reset_index(drop=True).copy()
-
-    df_work["Balance"] = pd.to_numeric(df_work["Balance"], errors="coerce")
-    df_work["BalanceChange"] = pd.to_numeric(df_work["BalanceChange"], errors="coerce")
-
-    df_work["movimiento_externo"] = (
-        df_work["Balance"] -
-        df_work["Balance"].shift(1) -
-        df_work["BalanceChange"]
-    )
-
-    # Detecta si tus montos están en centavos o en soles/pesos normales
-    escala = 100 if df_work["Balance"].abs().median() > 100000 else 1
-
-    monto_objetivo = float(monto_retiro) * escala
-    tolerancia_real = tolerancia * escala
-
-    # RETIRO REAL = movimiento externo negativo
-    candidatos = df_work[
-        (df_work["movimiento_externo"] < 0) &
-        (df_work["movimiento_externo"].abs().between(
-            monto_objetivo - tolerancia_real,
-            monto_objetivo + tolerancia_real
-        ))
-    ]
-
-    if candidatos.empty:
-        return None, None, df_work
-
-    idx_retiro = candidatos.index[0]
-    monto_encontrado = abs(df_work.loc[idx_retiro, "movimiento_externo"]) / escala
-
-    return idx_retiro, monto_encontrado, df_work
-       
+        
 # --- PÁGINA: VALIDAR ---
 def pagina_validar():
     st.markdown("## 📂 Nueva validación")
@@ -325,15 +160,8 @@ def pagina_validar():
 
             with st.spinner("Cargando archivo..."):
                 df = cargar_csv(tmp_path)
-
-            with st.spinner("Preparando clasificación auxiliar para reportes..."):
-                df = agregar_clasificacion_reporte(df)
-
-            with st.spinner("Detectando anomalías con PCA + Isolation Forest..."):
+            with st.spinner("Detectando anomalías..."):
                 df, _ = detectar_anomalias(df)
-
-            with st.spinner("Agregando clasificación IA..."):
-                df = agregar_clasificacion_ia(df)
 
             os.unlink(tmp_path)
 
@@ -342,32 +170,56 @@ def pagina_validar():
 
             if float(monto_validar) > 0:
                 # Buscar todos los retiros cercanos al monto
+                # pyrefly: ignore [missing-import]
                 import numpy as np
                 balance = df['Balance'].values
                 balance_change = df['BalanceChange'].values
                 diferencias = -(balance[:-1] - balance[1:] + balance_change[1:])
 
-                # Encontrar retiros con diferencia menor a $100 del monto ingresado
-                tolerancia = 100
-                indices_cercanos = np.where(
-                    np.abs(diferencias - float(monto_validar)) <= tolerancia
-                )[0]
+                # Encontrar retiros con diferencia menor a $1000 del monto ingresado
+                tolerancia = 1000
 
-                if len(indices_cercanos) == 0:
-                    # Ampliar tolerancia si no hay resultados
-                    idx_min = np.argmin(np.abs(diferencias - float(monto_validar)))
-                    indices_cercanos = [idx_min]
+                # Solo cuenta retiros de evento 0 o del último evento de free games (EventId != '0' pero el siguiente es '0' o cambia de juego)
+                event_ids = df['EventId'].astype(str).str.strip().values
+                mismo_game = (df['GameInstanceId'].values[:-1] == df['GameInstanceId'].values[1:])
+
+                cond_inicio_cero = (event_ids[:-1] == '0')
+                es_free_game_inicio = (event_ids[:-1] != '0')
+                siguiente_diferente = ~mismo_game
+                siguiente_cero = (event_ids[1:] == '0')
+                cond_ultimo_free = es_free_game_inicio & (siguiente_diferente | siguiente_cero)
+
+                mask_permitido = cond_inicio_cero | cond_ultimo_free
+                mask_retiros = (diferencias < -0.01) & mask_permitido
+
+                # Para evitar considerar recargas (diferencias > 0) como retiros,
+                # calculamos la distancia absoluta de los retiros reales (diferencias < -0.01).
+                diff_abs = np.full(len(diferencias), np.inf)
+                if np.any(mask_retiros):
+                    diff_abs[mask_retiros] = np.abs(diferencias[mask_retiros] + float(monto_validar))
+
+                indices_cercanos = np.where(diff_abs <= tolerancia)[0]
 
                 retiros_encontrados = []
                 for idx in indices_cercanos:
                     idx_retiro = idx + 1
-                    monto_real = diferencias[idx]
+                    monto_real = abs(diferencias[idx])
                     fecha = df.loc[idx_retiro, 'EventTime']
+                    # La fila del retiro: si hay una fila saltada en el CSV, es esa. Si no, es la fila donde se refleja el salto (idx_retiro)
+                    if '_fila_csv' in df.columns:
+                        fila_antes = int(df.loc[idx, '_fila_csv'])
+                        fila_despues = int(df.loc[idx_retiro, '_fila_csv'])
+                        if fila_despues - fila_antes > 1:
+                            fila_csv = fila_antes + 1 # Fila omitida en la lectura (ej. sin EventTime)
+                        else:
+                            fila_csv = fila_despues # Reflejado entre estas dos, apuntamos a la posterior
+                    else:
+                        fila_csv = idx_retiro + 1
                     retiros_encontrados.append({
                         'idx': idx_retiro,
                         'monto': monto_real,
                         'fecha': fecha,
-                        'fila': idx_retiro + 1
+                        'fila': fila_csv
                     })
 
                 st.session_state['retiros_encontrados'] = retiros_encontrados
@@ -405,6 +257,8 @@ def pagina_validar():
 
             if st.button("✅ Validar retiro seleccionado", type="primary", use_container_width=True):
                 st.session_state['retiro_confirmado'] = retiro_seleccionado
+        elif 'df_procesado' in st.session_state and st.session_state.get('monto_validar', 0) > 0:
+            st.error(f"❌ No se encontró ningún retiro cercano a **${st.session_state['monto_validar']:,.2f} MXN** en el archivo cargado.")
 
         # Procesar una vez confirmado el retiro
         if 'retiro_confirmado' in st.session_state and 'df_procesado' in st.session_state:
@@ -416,14 +270,6 @@ def pagina_validar():
 
             idx_evento = retiro['idx']
             monto_encontrado = retiro['monto']
-
-            if "clasificacion" not in df.columns:
-                df = agregar_clasificacion_reporte(df)
-
-            if "clasificacion_ia" not in df.columns:
-                df = agregar_clasificacion_ia(df)
-
-            st.session_state["df_procesado"] = df
 
             # Generar reporte con índice específico
             reporte_whatsapp = generar_reporte_whatsapp(
@@ -467,7 +313,6 @@ def pagina_validar():
             if reporte_qa:
                 st.markdown("### 🔴 Registros sospechosos")
                 df_qa = anomalias.copy()
-                df_qa['Clasificación IA'] = df_qa['clasificacion_ia']
                 df_qa['Fila'] = df_qa.index + 1
                 df_qa['Fecha y Hora'] = df_qa['EventTime'].astype(str)
                 df_qa['Juego'] = df_qa['GameId']
@@ -483,7 +328,7 @@ def pagina_validar():
 
                 st.dataframe(
                     df_qa[['Fila', 'GameInstanceID', 'Fecha y Hora', 'Juego',
-                            'Apuesta', 'Ganancia', 'Jackpot', 'Ratio', 'Clasificación IA', 'Tipo', 'Razón']],
+                            'Apuesta', 'Ganancia', 'Jackpot', 'Ratio', 'Tipo', 'Razón']],
                     use_container_width=True,
                     hide_index=True,
                     column_config={
@@ -502,61 +347,7 @@ def pagina_validar():
                     if key in st.session_state:
                         del st.session_state[key]
                 st.rerun()
-def buscar_retiro_solo_retiros(df, monto_retiro, tolerancia=1.00):
-    df = df.reset_index(drop=True).copy()
 
-    balance = pd.to_numeric(df["Balance"], errors="coerce").values
-    balance_change = pd.to_numeric(df["BalanceChange"], errors="coerce").values
-
-    # Mantengo tu fórmula original
-    diferencias = -(balance[:-1] - balance[1:] + balance_change[1:])
-
-    monto_retiro = float(monto_retiro)
-
-    # La diferencia calculada corresponde a la fila i+1
-    idx_eventos = np.arange(1, len(df))
-
-    # Filtro obligatorio: solo filas clasificadas como retiro
-    if "clasificacion" in df.columns:
-        clasificacion = (
-            df["clasificacion"]
-            .astype(str)
-            .str.strip()
-            .str.lower()
-            .values[1:]
-        )
-
-        candidatos = clasificacion == "retiro"
-    else:
-        candidatos = np.ones(len(diferencias), dtype=bool)
-
-    # Filtro adicional para evitar recargas
-    balance_change_evento = balance_change[1:]
-
-    candidatos = (
-        candidatos &
-        np.isfinite(diferencias) &
-        (balance_change_evento < 0)
-    )
-
-    if not candidatos.any():
-        return None, None
-
-    diferencias_filtradas = np.where(candidatos, diferencias, np.nan)
-    diff_abs = np.abs(diferencias_filtradas - monto_retiro)
-
-    if np.all(np.isnan(diff_abs)):
-        return None, None
-
-    idx_min = int(np.nanargmin(diff_abs))
-    monto_encontrado = diferencias[idx_min]
-
-    if abs(monto_encontrado - monto_retiro) > tolerancia:
-        return None, None
-
-    idx_retiro = idx_min + 1
-
-    return idx_retiro, monto_encontrado
 # --- PÁGINA: HISTORIAL ---
 def pagina_historial():
     st.markdown("## 📜 Historial de validaciones")
@@ -571,7 +362,10 @@ def pagina_historial():
             return
 
         df_hist = pd.DataFrame(response.data)
-        df_hist['fecha_procesamiento'] = pd.to_datetime(df_hist['fecha_procesamiento']).dt.strftime('%d/%m/%Y %H:%M')
+        df_hist['fecha_procesamiento'] = pd.to_datetime(df_hist['fecha_procesamiento'])
+        if df_hist['fecha_procesamiento'].dt.tz is None:
+            df_hist['fecha_procesamiento'] = df_hist['fecha_procesamiento'].dt.tz_localize('UTC')
+        df_hist['fecha_procesamiento'] = df_hist['fecha_procesamiento'].dt.tz_convert('America/Lima').dt.strftime('%d/%m/%Y %H:%M')
         df_hist['fecha_inicio'] = pd.to_datetime(df_hist['fecha_inicio']).dt.strftime('%d/%m/%Y')
         df_hist['fecha_fin'] = pd.to_datetime(df_hist['fecha_fin']).dt.strftime('%d/%m/%Y')
         df_hist['resultado'] = df_hist['resultado'].apply(
@@ -620,9 +414,10 @@ def pagina_jugadores():
             return
 
         df_jug = pd.DataFrame(response.data)
-        df_jug['ultima_actualizacion'] = pd.to_datetime(
-            df_jug['ultima_actualizacion']
-        ).dt.strftime('%d/%m/%Y %H:%M')
+        df_jug['ultima_actualizacion'] = pd.to_datetime(df_jug['ultima_actualizacion'])
+        if df_jug['ultima_actualizacion'].dt.tz is None:
+            df_jug['ultima_actualizacion'] = df_jug['ultima_actualizacion'].dt.tz_localize('UTC')
+        df_jug['ultima_actualizacion'] = df_jug['ultima_actualizacion'].dt.tz_convert('America/Lima').dt.strftime('%d/%m/%Y %H:%M')
         df_jug['apuesta_promedio'] = df_jug['apuesta_promedio'].apply(lambda x: f"${x:,.2f}")
         df_jug['apuesta_max'] = df_jug['apuesta_max'].apply(lambda x: f"${x:,.2f}")
         df_jug['ganancia_max'] = df_jug['ganancia_max'].apply(lambda x: f"${x:,.2f}")
@@ -662,6 +457,7 @@ def main():
             ["📂 Nueva validación", "📜 Historial", "👤 Jugadores"],
             label_visibility="collapsed"
         )
+
 
         st.divider()
         if st.button("Cerrar sesión", use_container_width=True):
